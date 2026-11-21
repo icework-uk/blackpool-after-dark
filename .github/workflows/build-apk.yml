@@ -43,7 +43,7 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
       # Phone-friendly download link that always points at the newest build:
-      # https://github.com/joeinblackpool/blackpool-after-dark/releases/latest/download/blackpool-after-dark.apk
+      # https://github.com/icework-uk/blackpool-after-dark/releases/latest/download/blackpool-after-dark.apk
       - name: Publish APK as the latest release
         if: github.ref == 'refs/heads/main'
         run: |

@@ -1,5 +1,5 @@
 # Publishes the web game in game/ to the gh-pages branch on every push to main.
-# GitHub Pages serves that branch at https://joeinblackpool.github.io/blackpool-after-dark/
+# GitHub Pages serves that branch at https://icework-uk.github.io/blackpool-after-dark/
 name: Publish game website
 
 on:
