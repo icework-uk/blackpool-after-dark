@@ -1,0 +1,120 @@
+# Squash-merges Claude's pull requests (open, not draft, branch name starting claude/, from this repo)
+# once the build check below has passed on the PR's latest commit, so the site goes live by itself.
+# GitHub's own "Allow auto-merge" setting isn't available for private repos on the free plan,
+# so this workflow does the same job.
+#
+# Never merges a PR that has conflicts, or a check that failed or is still running. Repos with no
+# checks at all: the PR is merged about 90 seconds after it opens, once nothing else has appeared.
+# PRs that change .github/workflows/ are left for the owner, because GITHUB_TOKEN can't merge them.
+# No schedule on purpose: it only runs when a check finishes, so it uses almost no Actions minutes.
+# Cloudflare Workers Builds deploys main after the merge, as it does for any push.
+name: Auto-merge Claude PRs
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  check_suite:
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+  checks: read
+concurrency: auto-merge
+jobs:
+  auto-merge:
+    # Skip straight away (no runner, no minutes) unless the finished check was on a Claude branch.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.head_ref, 'claude/') ||
+      startsWith(github.event.check_suite.head_branch, 'claude/') ||
+      startsWith(github.event.workflow_run.head_branch, 'claude/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+      REQUIRED_CHECK: ""
+      # One line per push-triggered workflow to start after a merge: file name, then the path
+      # patterns from its own "on: push" filter (a leading ! means paths-ignore). No patterns = always.
+      AFTER_MERGE: |
+        deploy-pages.yml game/** .github/workflows/deploy-pages.yml
+        build-apk.yml
+    steps:
+      # When a PR opens or changes, give its other checks (Cloudflare, Vercel, Actions) time to start.
+      - name: Wait for checks to start
+        if: github.event_name == 'pull_request'
+        run: sleep 90
+      # No checkout: nothing from a PR branch is ever run here.
+      - name: Merge every Claude PR that is ready
+        run: |
+          set -euo pipefail
+          prs=$(gh api "repos/$R/pulls?state=open&base=main&per_page=100" \
+            --jq '.[] | select(.head.ref | startswith("claude/")) | select(.draft | not)
+              | select(.head.repo.full_name == "'"$R"'") | [.number, .head.ref, .head.sha] | @tsv')
+          [ -n "$prs" ] || { echo "No Claude PRs open."; exit 0; }
+          while IFS=$'\t' read -r n branch sha; do
+            echo "::group::#$n $branch ($sha)"
+            if gh api "repos/$R/pulls/$n/files?per_page=100" --jq '.[].filename' | grep -q '^\.github/workflows/'; then
+              echo "Changes workflow files, which GITHUB_TOKEN can't merge: left for the owner."; echo "::endgroup::"; continue
+            fi
+            # Newest run of each check on the latest commit.
+            checks=$(gh api "repos/$R/commits/$sha/check-runs?per_page=100&filter=latest" \
+              --jq '.check_runs | map(select(.name != "auto-merge")) | group_by(.name) | map(max_by(.started_at))[]
+                | [.name, .status, (.conclusion // "")] | @tsv')
+            echo "$checks"
+            if [ -n "$REQUIRED_CHECK" ] && ! printf '%s\n' "$checks" | awk -F'\t' -v c="$REQUIRED_CHECK" '$1 == c' | grep -q .; then
+              echo "\"$REQUIRED_CHECK\" hasn't run yet."; echo "::endgroup::"; continue
+            fi
+            if printf '%s\n' "$checks" | awk -F'\t' '$2 != "completed"' | grep -q .; then
+              echo "A check is still running."; echo "::endgroup::"; continue
+            fi
+            if printf '%s\n' "$checks" | awk -F'\t' '$3 != "success" && $3 != "skipped" && $3 != "neutral"' | grep -q .; then
+              echo "A check didn't pass: not merging."; echo "::endgroup::"; continue
+            fi
+            mergeable=""
+            for _ in 1 2 3 4 5; do
+              mergeable=$(gh api "repos/$R/pulls/$n" --jq '.mergeable // "unknown"')
+              [ "$mergeable" != "unknown" ] && break; sleep 5
+            done
+            if [ "$mergeable" != "true" ]; then echo "Not mergeable ($mergeable): not merging."; echo "::endgroup::"; continue; fi
+            files=$(gh api --paginate "repos/$R/pulls/$n/files?per_page=100" --jq '.[].filename')
+            # sha: refuses if anything was pushed after the checks above.
+            if gh api -X PUT "repos/$R/pulls/$n/merge" -f merge_method=squash -f sha="$sha" >/dev/null; then
+              echo "Merged #$n."
+              gh api -X DELETE "repos/$R/git/refs/heads/$branch" >/dev/null 2>&1 || true
+              # Merges made with GITHUB_TOKEN don't start "on: push" workflows (deploys, IndexNow,
+              # live checks), so start the ones whose path filters match this PR's files.
+              to_run=$(FILES="$files" python3 - <<'PY'
+          import os, re
+          def rx(p):
+              out, i = "", 0
+              while i < len(p):
+                  if p.startswith("**/", i): out += "(?:.*/)?"; i += 3
+                  elif p.startswith("**", i): out += ".*"; i += 2
+                  elif p[i] == "*": out += "[^/]*"; i += 1
+                  elif p[i] == "?": out += "[^/]"; i += 1
+                  else: out += re.escape(p[i]); i += 1
+              return re.compile(out + r"\Z")
+          files = [f for f in os.environ["FILES"].splitlines() if f]
+          for line in os.environ.get("AFTER_MERGE", "").splitlines():
+              parts = line.split()
+              if not parts: continue
+              wf, pats = parts[0], parts[1:]
+              inc = [rx(p) for p in pats if not p.startswith("!")]
+              exc = [rx(p[1:]) for p in pats if p.startswith("!")]
+              if inc: hit = any(r.match(f) for f in files for r in inc)
+              elif exc: hit = any(not any(r.match(f) for r in exc) for f in files)
+              else: hit = True
+              if hit: print(wf)
+          PY
+              )
+              for wf in $to_run; do
+                echo "Starting $wf."
+                gh workflow run "$wf" -R "$R" --ref main || echo "::warning::Couldn't start $wf."
+              done
+            else
+              echo "::warning::Merging #$n failed."
+            fi
+            echo "::endgroup::"
+          done <<< "$prs"
