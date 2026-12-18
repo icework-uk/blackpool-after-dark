@@ -4,7 +4,8 @@
 # so this workflow does the same job.
 #
 # Never merges a PR that has conflicts, or a check that failed or is still running. Repos with no
-# checks at all: the PR is merged about 90 seconds after it opens, once nothing else has appeared.
+# checks at all: the PR is merged about 40 seconds after it opens, once nothing else has appeared.
+# (Wait cut from 90 s on 18 Dec 2026 so each run bills 1 Actions minute instead of 2.)
 # PRs that change .github/workflows/ are left for the owner, because GITHUB_TOKEN can't merge them.
 # No schedule on purpose: it only runs when a check finishes, so it uses almost no Actions minutes.
 # Cloudflare Workers Builds deploys main after the merge, as it does for any push.
@@ -44,7 +45,7 @@ jobs:
       # When a PR opens or changes, give its other checks (Cloudflare, Vercel, Actions) time to start.
       - name: Wait for checks to start
         if: github.event_name == 'pull_request'
-        run: sleep 90
+        run: sleep 40
       # No checkout: nothing from a PR branch is ever run here.
       - name: Merge every Claude PR that is ready
         run: |
